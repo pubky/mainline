@@ -235,6 +235,10 @@ pub enum PutQueryError {
     /// PutQuery timed out with no responses neither success or errors
     #[error("PutQuery timed out with no responses neither success or errors")]
     Timeout,
+
+    /// The thread that does the work of the node ended unexpectedly.
+    #[error("The DHT node is not running anymore")]
+    Shutdown,
 }
 
 /// PutQuery for [crate::MutableItem] errors
