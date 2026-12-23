@@ -22,6 +22,13 @@ pub const DEFAULT_QUERY_TIMEOUT: Duration = Duration::from_secs(30);
 /// Limits the traffic and the work a malicious node can cause within the timeout.
 const MAX_VISITED: usize = 1000;
 
+/// The number of candidates a query keeps, at most. It only looks at the closest
+/// [MAX_BUCKET_SIZE_K], so the others make no difference, except that they would keep out more
+/// nodes with the same IP.
+///
+/// Each new candidate is compared with all of them, and a malicious node can name very many.
+const MAX_CANDIDATES: usize = 200;
+
 /// Aggregate diagnostics for a mutable GET query.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct GetMutableOutcome {
@@ -211,6 +218,7 @@ impl IterativeQuery {
     pub fn add_candidate(&mut self, node: Node) {
         // ready for a ipv6 routing table?
         self.closest.add(node);
+        self.closest.truncate(MAX_CANDIDATES);
     }
 
     /// Add a vote for this node's address.
