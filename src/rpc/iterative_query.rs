@@ -3,6 +3,7 @@
 use std::collections::HashMap;
 use std::collections::HashSet;
 use std::net::SocketAddrV4;
+use std::time::{Duration, Instant};
 
 use tracing::{debug, trace};
 
@@ -12,6 +13,21 @@ use crate::{
     common::{Id, Node, RequestSpecific, RequestTypeSpecific, MAX_BUCKET_SIZE_K},
     rpc::Response,
 };
+
+/// Default time a query may take in total. Usually it takes a few seconds.
+pub const DEFAULT_QUERY_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// The number of nodes a query visits, at most. Usually it visits less than two hundred.
+///
+/// Limits the traffic and the work a malicious node can cause within the timeout.
+const MAX_VISITED: usize = 1000;
+
+/// The number of candidates a query keeps, at most. It only looks at the closest
+/// [MAX_BUCKET_SIZE_K], so the others make no difference, except that they would keep out more
+/// nodes with the same IP.
+///
+/// Each new candidate is compared with all of them, and a malicious node can name very many.
+const MAX_CANDIDATES: usize = 200;
 
 /// Aggregate diagnostics for a mutable GET query.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
@@ -92,6 +108,8 @@ pub(crate) struct IterativeQuery {
     responses: Vec<Response>,
     mutable_outcome: GetMutableOutcome,
     public_address_votes: HashMap<SocketAddrV4, u16>,
+    started_at: Instant,
+    timeout: Duration,
 }
 
 #[derive(Debug)]
@@ -112,7 +130,12 @@ impl GetRequestSpecific {
 }
 
 impl IterativeQuery {
-    pub fn new(requester_id: Id, target: Id, request: GetRequestSpecific) -> Self {
+    pub fn new(
+        requester_id: Id,
+        target: Id,
+        request: GetRequestSpecific,
+        timeout: Duration,
+    ) -> Self {
         let request_type = match request {
             GetRequestSpecific::FindNode(s) => RequestTypeSpecific::FindNode(s),
             GetRequestSpecific::GetPeers(s) => RequestTypeSpecific::GetPeers(s),
@@ -138,6 +161,9 @@ impl IterativeQuery {
             mutable_outcome: GetMutableOutcome::default(),
 
             public_address_votes: HashMap::new(),
+
+            started_at: Instant::now(),
+            timeout,
         }
     }
 
@@ -192,6 +218,7 @@ impl IterativeQuery {
     pub fn add_candidate(&mut self, node: Node) {
         // ready for a ipv6 routing table?
         self.closest.add(node);
+        self.closest.truncate(MAX_CANDIDATES);
     }
 
     /// Add a vote for this node's address.
@@ -273,6 +300,12 @@ impl IterativeQuery {
     ///
     /// Returns true if it is done.
     pub fn tick(&mut self, socket: &mut KrpcSocket) -> bool {
+        if self.started_at.elapsed() >= self.timeout {
+            debug!(id=?self.target(), visited = ?self.visited.len(), responders = ?self.responders.len(), "Query timed out");
+
+            return true;
+        }
+
         // Visit closest nodes
         self.visit_closest(socket);
 
@@ -301,6 +334,7 @@ impl IterativeQuery {
             .take(MAX_BUCKET_SIZE_K)
             .filter(|node| !self.visited.contains(&node.address()))
             .map(|node| node.address())
+            .take(MAX_VISITED.saturating_sub(self.visited.len()))
             .collect::<Vec<_>>();
 
         for address in to_visit {

@@ -118,6 +118,18 @@ impl DhtBuilder {
         self
     }
 
+    /// How long a query may take in total.
+    ///
+    /// A malicious node can always answer with yet another node that is closer to the target. After
+    /// this time the query ends with what it found so far.
+    ///
+    /// Defaults to [crate::DEFAULT_QUERY_TIMEOUT]
+    pub fn query_timeout(&mut self, query_timeout: Duration) -> &mut Self {
+        self.0.query_timeout = query_timeout;
+
+        self
+    }
+
     /// Create a Dht node.
     pub fn build(&self) -> Result<Dht, std::io::Error> {
         Dht::new(self.0.clone())

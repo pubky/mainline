@@ -35,7 +35,7 @@ use socket::KrpcSocket;
 pub use crate::common::messages;
 pub use closest_nodes::ClosestNodes;
 pub use info::Info;
-pub use iterative_query::{GetMutableOutcome, GetRequestSpecific};
+pub use iterative_query::{GetMutableOutcome, GetRequestSpecific, DEFAULT_QUERY_TIMEOUT};
 pub use put_query::{ConcurrencyError, PutError, PutOutcome, PutQueryError};
 pub use socket::DEFAULT_REQUEST_TIMEOUT;
 
@@ -96,6 +96,8 @@ pub struct Rpc {
 
     server: Server,
 
+    query_timeout: Duration,
+
     public_address: Option<SocketAddrV4>,
     firewalled: bool,
 }
@@ -144,6 +146,8 @@ impl Rpc {
             subnets_sum: 20,
 
             server: Server::new(config.server_settings),
+
+            query_timeout: config.query_timeout,
 
             public_address: None,
             firewalled: true,
@@ -381,7 +385,7 @@ impl Rpc {
             debug!(?node_id, "Bootstrapping the routing table");
         }
 
-        let mut query = IterativeQuery::new(*self.id(), target, request);
+        let mut query = IterativeQuery::new(*self.id(), target, request, self.query_timeout);
 
         // Seed the query either with the closest nodes from the routing table, or the
         // bootstrapping nodes if the closest nodes are not enough.
@@ -1257,5 +1261,93 @@ mod tests {
         assert_eq!(outcome.invalid_responses, 1);
         assert_eq!(outcome.responded(), 1);
         assert_eq!(outcome.timed_out(), 0);
+    }
+
+    #[test]
+    fn query_ends_after_timeout() {
+        let mut rpc = Rpc::new(config::Config {
+            bootstrap: Some(vec![]),
+            bind_address: Some(Ipv4Addr::LOCALHOST),
+            request_timeout: Duration::from_secs(60),
+            query_timeout: Duration::from_millis(100),
+            ..Default::default()
+        })
+        .unwrap();
+
+        // Never answers.
+        let silent = std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let SocketAddr::V4(silent) = silent.local_addr().unwrap() else {
+            unreachable!()
+        };
+        let target = Id::random();
+        let find = || GetRequestSpecific::FindNode(FindNodeRequestArguments { target });
+
+        let started = Instant::now();
+        assert!(rpc.get(find(), Some(&[silent])).is_none());
+        while rpc.tick().done_get_queries.is_empty() {
+            assert!(started.elapsed() < Duration::from_secs(5));
+        }
+
+        // The next query does not join the old one.
+        assert!(rpc.get(find(), None).is_none());
+    }
+
+    #[test]
+    fn query_visits_a_limited_number_of_nodes() {
+        let mut rpc = Rpc::new(config::Config {
+            bootstrap: Some(vec![]),
+            bind_address: Some(Ipv4Addr::LOCALHOST),
+            ..Default::default()
+        })
+        .unwrap();
+        let target = Id::from([0; 20]);
+        rpc.get(
+            GetRequestSpecific::FindNode(FindNodeRequestArguments { target }),
+            None,
+        );
+        let query = rpc.iterative_queries.get_mut(&target).unwrap();
+
+        // Every node is closer than the one before.
+        for i in 0..1100_u32 {
+            let mut id = [0; 20];
+            id[..4].copy_from_slice(&(u32::MAX - i).to_be_bytes());
+            let address = SocketAddrV4::new(Ipv4Addr::from_bits((127 << 24) + i + 2), 1);
+            query.add_candidate(Node::new(Id::from(id), address));
+            query.tick(&mut rpc.socket);
+        }
+
+        assert_eq!(query.mutable_outcome().queried, 1000);
+    }
+
+    #[test]
+    fn query_keeps_a_limited_number_of_candidates() {
+        let mut rpc = Rpc::new(config::Config {
+            bootstrap: Some(vec![]),
+            bind_address: Some(Ipv4Addr::LOCALHOST),
+            ..Default::default()
+        })
+        .unwrap();
+        let target = Id::from([0; 20]);
+        rpc.get(
+            GetRequestSpecific::FindNode(FindNodeRequestArguments { target }),
+            None,
+        );
+        let query = rpc.iterative_queries.get_mut(&target).unwrap();
+
+        // Every other node is closer than all before, the rest is farther away.
+        for i in 0..2000_u32 {
+            let distance = if i % 2 == 0 { 10_000 - i } else { 10_000 + i };
+            let mut id = [0; 20];
+            id[..4].copy_from_slice(&distance.to_be_bytes());
+            let address = SocketAddrV4::new(Ipv4Addr::from_bits((127 << 24) + i + 2), 1);
+            query.add_candidate(Node::new(Id::from(id), address));
+        }
+
+        let nodes = query.closest().nodes();
+        assert_eq!(nodes.len(), 200);
+        for (i, node) in nodes.iter().enumerate() {
+            let distance = 10_000 - 1998 + 2 * i as u32;
+            assert_eq!(node.id().as_bytes()[..4], distance.to_be_bytes());
+        }
     }
 }

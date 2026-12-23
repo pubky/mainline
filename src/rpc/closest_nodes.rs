@@ -67,6 +67,11 @@ impl ClosestNodes {
         }
     }
 
+    /// Keep only this many of the closest nodes.
+    pub(crate) fn truncate(&mut self, len: usize) {
+        self.nodes.truncate(len);
+    }
+
     /// Take enough nodes closest to the target, until the following are satisfied:
     /// 1. At least the closest `k` nodes (20).
     /// 2. The last node should be at a distance `edk` which is the expected distance of the 20th
