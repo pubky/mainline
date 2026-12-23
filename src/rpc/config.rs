@@ -1,9 +1,10 @@
 use std::{
     net::{Ipv4Addr, SocketAddrV4},
+    sync::Arc,
     time::Duration,
 };
 
-use super::{ServerSettings, DEFAULT_REQUEST_TIMEOUT};
+use super::{DhtSocket, ServerSettings, DEFAULT_REQUEST_TIMEOUT};
 
 #[derive(Debug, Clone)]
 /// Dht Configurations
@@ -39,6 +40,11 @@ pub struct Config {
     ///
     /// Defaults to 0.0.0.0 (all interfaces)
     pub bind_address: Option<Ipv4Addr>,
+    /// Socket to use instead of opening one. [Self::port] and [Self::bind_address] are ignored
+    /// then.
+    ///
+    /// Defaults to None
+    pub socket: Option<Arc<dyn DhtSocket>>,
 }
 
 impl Default for Config {
@@ -51,6 +57,7 @@ impl Default for Config {
             server_mode: false,
             public_ip: None,
             bind_address: None,
+            socket: None,
         }
     }
 }

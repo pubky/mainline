@@ -3,8 +3,10 @@
 mod inflight_requests;
 use crate::common::{ErrorSpecific, Message, MessageType, RequestSpecific, ResponseSpecific};
 use inflight_requests::InflightRequests;
-use std::io::ErrorKind;
+use std::fmt::Debug;
+use std::io::{self, ErrorKind};
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, UdpSocket};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tracing::{debug, trace, warn};
 
@@ -22,11 +24,60 @@ pub const READ_TIMEOUT: Duration = Duration::from_millis(50);
 /// Cleanup interval for expired inflight requests to avoid overhead on every recv
 const INFLIGHT_CLEANUP_INTERVAL: Duration = Duration::from_millis(200);
 
+/// Carries the packets of a node.
+///
+/// Implement this if the node must not open the socket itself, for example because the socket
+/// needs options that keep its traffic out of a VPN tunnel, or because IPv4 packets have to be
+/// translated for an IPv6-only network. See [crate::DhtBuilder::socket].
+pub trait DhtSocket: Debug + Send + Sync {
+    /// Sends one packet.
+    fn send_to(&self, packet: &[u8], to: SocketAddrV4) -> io::Result<usize>;
+
+    /// Receives one packet and tells who sent it.
+    ///
+    /// Must return [ErrorKind::WouldBlock] if nothing arrives for a short time, at most about 50
+    /// milliseconds: the node does all its other work between two calls. It is called again right
+    /// after an error, so an implementation that fails without waiting keeps the CPU busy.
+    fn recv_from(&self, buffer: &mut [u8]) -> io::Result<(usize, SocketAddrV4)>;
+
+    /// The address the socket is bound to.
+    fn local_addr(&self) -> io::Result<SocketAddrV4>;
+}
+
+impl DhtSocket for UdpSocket {
+    fn send_to(&self, packet: &[u8], to: SocketAddrV4) -> io::Result<usize> {
+        UdpSocket::send_to(self, packet, to)
+    }
+
+    fn recv_from(&self, buffer: &mut [u8]) -> io::Result<(usize, SocketAddrV4)> {
+        match UdpSocket::recv_from(self, buffer)? {
+            (len, SocketAddr::V4(from)) => Ok((len, from)),
+            (_, SocketAddr::V6(_)) => {
+                trace!(
+                    context = "socket_validation",
+                    message = "Received IPv6 packet"
+                );
+                Err(ErrorKind::WouldBlock.into())
+            }
+        }
+    }
+
+    fn local_addr(&self) -> io::Result<SocketAddrV4> {
+        match UdpSocket::local_addr(self)? {
+            SocketAddr::V4(addr) => Ok(addr),
+            SocketAddr::V6(_) => Err(io::Error::new(
+                ErrorKind::Unsupported,
+                "mainline does not support IPv6 sockets",
+            )),
+        }
+    }
+}
+
 /// A UdpSocket wrapper that formats and correlates DHT requests and responses.
 #[derive(Debug)]
 pub struct KrpcSocket {
     next_tid: u32,
-    socket: UdpSocket,
+    socket: Arc<dyn DhtSocket>,
     pub(crate) server_mode: bool,
     inflight_requests: InflightRequests,
     last_cleanup: Instant,
@@ -37,24 +88,11 @@ pub struct KrpcSocket {
 impl KrpcSocket {
     pub(crate) fn new(config: &Config) -> Result<Self, std::io::Error> {
         let request_timeout = config.request_timeout;
-        let port = config.port;
-        let bind_addr = config.bind_address.unwrap_or(Ipv4Addr::UNSPECIFIED);
-
-        let socket = if let Some(port) = port {
-            UdpSocket::bind(SocketAddr::from((bind_addr, port)))?
-        } else {
-            match UdpSocket::bind(SocketAddr::from((bind_addr, DEFAULT_PORT))) {
-                Ok(socket) => Ok(socket),
-                Err(_) => UdpSocket::bind(SocketAddr::from((bind_addr, 0))),
-            }?
+        let socket = match &config.socket {
+            Some(socket) => Arc::clone(socket),
+            None => Arc::new(bind(config)?),
         };
-
-        let local_addr = match socket.local_addr()? {
-            SocketAddr::V4(addr) => addr,
-            SocketAddr::V6(_) => unimplemented!("KrpcSocket does not support Ipv6"),
-        };
-
-        socket.set_read_timeout(Some(READ_TIMEOUT))?;
+        let local_addr = socket.local_addr()?;
 
         Ok(Self {
             socket,
@@ -146,7 +184,7 @@ impl KrpcSocket {
         }
 
         match self.socket.recv_from(&mut buf) {
-            Ok((amt, SocketAddr::V4(from))) => {
+            Ok((amt, from)) => {
                 let bytes = &buf[..amt];
 
                 if from.port() == 0 {
@@ -203,12 +241,6 @@ impl KrpcSocket {
                         );
                     }
                 }
-            }
-            Ok((_, SocketAddr::V6(_))) => {
-                trace!(
-                    context = "socket_validation",
-                    message = "Received IPv6 packet"
-                );
             }
             Err(error) => match error.kind() {
                 ErrorKind::WouldBlock => {}
@@ -282,6 +314,22 @@ impl KrpcSocket {
         trace!(context = "socket_message_sending", message = ?message);
         Ok(())
     }
+}
+
+fn bind(config: &Config) -> io::Result<UdpSocket> {
+    let bind_addr = config.bind_address.unwrap_or(Ipv4Addr::UNSPECIFIED);
+
+    let socket = if let Some(port) = config.port {
+        UdpSocket::bind(SocketAddr::from((bind_addr, port)))?
+    } else {
+        match UdpSocket::bind(SocketAddr::from((bind_addr, DEFAULT_PORT))) {
+            Ok(socket) => Ok(socket),
+            Err(_) => UdpSocket::bind(SocketAddr::from((bind_addr, 0))),
+        }?
+    };
+    socket.set_read_timeout(Some(READ_TIMEOUT))?;
+
+    Ok(socket)
 }
 
 #[derive(thiserror::Error, Debug)]

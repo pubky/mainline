@@ -3,6 +3,7 @@
 use std::{
     collections::HashMap,
     net::{Ipv4Addr, SocketAddrV4, ToSocketAddrs},
+    sync::Arc,
     thread,
     time::Duration,
 };
@@ -18,8 +19,8 @@ use crate::{
         MutableItem, PutImmutableRequestArguments, PutMutableRequestArguments, PutRequestSpecific,
     },
     rpc::{
-        to_socket_address, ConcurrencyError, GetMutableOutcome, GetRequestSpecific, Info, PutError,
-        PutOutcome, PutQueryError, Response, Rpc,
+        to_socket_address, ConcurrencyError, DhtSocket, GetMutableOutcome, GetRequestSpecific,
+        Info, PutError, PutOutcome, PutQueryError, Response, Rpc,
     },
     Node, ServerSettings,
 };
@@ -114,6 +115,15 @@ impl DhtBuilder {
     /// Defaults to 0.0.0.0 (all interfaces).
     pub fn bind_address(&mut self, bind_address: Ipv4Addr) -> &mut Self {
         self.0.bind_address = Some(bind_address);
+
+        self
+    }
+
+    /// Use this socket instead of opening one.
+    ///
+    /// [Self::port] and [Self::bind_address] have no effect then.
+    pub fn socket(&mut self, socket: Arc<dyn DhtSocket>) -> &mut Self {
+        self.0.socket = Some(socket);
 
         self
     }
@@ -1359,5 +1369,52 @@ mod test {
             .nodes
             .iter()
             .all(|n| n.to_bootstrap().len() == size - 1));
+    }
+
+    #[test]
+    fn uses_the_given_socket() {
+        #[derive(Debug)]
+        struct Counting {
+            socket: std::net::UdpSocket,
+            sent: std::sync::atomic::AtomicUsize,
+        }
+
+        impl DhtSocket for Counting {
+            fn send_to(&self, packet: &[u8], to: SocketAddrV4) -> std::io::Result<usize> {
+                self.sent.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                DhtSocket::send_to(&self.socket, packet, to)
+            }
+
+            fn recv_from(&self, buffer: &mut [u8]) -> std::io::Result<(usize, SocketAddrV4)> {
+                DhtSocket::recv_from(&self.socket, buffer)
+            }
+
+            fn local_addr(&self) -> std::io::Result<SocketAddrV4> {
+                DhtSocket::local_addr(&self.socket)
+            }
+        }
+
+        let testnet = Testnet::builder(5).build().unwrap();
+        let socket = std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        socket
+            .set_read_timeout(Some(Duration::from_millis(50)))
+            .unwrap();
+        let socket = Arc::new(Counting {
+            socket,
+            sent: Default::default(),
+        });
+
+        let dht = Dht::builder()
+            .bootstrap(&testnet.bootstrap)
+            .socket(socket.clone())
+            .build()
+            .unwrap();
+        dht.put_immutable(b"value").unwrap();
+
+        assert_eq!(
+            dht.info().local_addr(),
+            DhtSocket::local_addr(socket.as_ref()).unwrap()
+        );
+        assert!(socket.sent.load(std::sync::atomic::Ordering::Relaxed) > 0);
     }
 }
