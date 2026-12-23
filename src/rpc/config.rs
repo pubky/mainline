@@ -39,6 +39,10 @@ pub struct Config {
     ///
     /// Defaults to 0.0.0.0 (all interfaces)
     pub bind_address: Option<Ipv4Addr>,
+    /// Whether to stay in client mode even if this node is publicly accessible.
+    ///
+    /// Defaults to false where it will run in [Adaptive mode](https://github.com/pubky/mainline?tab=readme-ov-file#adaptive-mode).
+    pub client_only: bool,
 }
 
 impl Default for Config {
@@ -51,6 +55,7 @@ impl Default for Config {
             server_mode: false,
             public_ip: None,
             bind_address: None,
+            client_only: false,
         }
     }
 }

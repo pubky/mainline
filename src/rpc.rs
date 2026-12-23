@@ -96,6 +96,8 @@ pub struct Rpc {
 
     server: Server,
 
+    client_only: bool,
+
     public_address: Option<SocketAddrV4>,
     firewalled: bool,
 }
@@ -144,6 +146,8 @@ impl Rpc {
             subnets_sum: 20,
 
             server: Server::new(config.server_settings),
+
+            client_only: config.client_only,
 
             public_address: None,
             firewalled: true,
@@ -799,7 +803,7 @@ impl Rpc {
     /// responsibility in the DHT. Nodes that are firewalled, or behind NAT, should not
     /// enable server mode unless explicitly configured to do so.
     fn try_switching_to_server_mode(&mut self) {
-        if !self.server_mode() && !self.firewalled() {
+        if !self.client_only && !self.server_mode() && !self.firewalled() {
             info!("Adaptive mode: have been running long enough (not firewalled), switching to server mode");
             self.socket.server_mode = true;
         }
@@ -1257,5 +1261,23 @@ mod tests {
         assert_eq!(outcome.invalid_responses, 1);
         assert_eq!(outcome.responded(), 1);
         assert_eq!(outcome.timed_out(), 0);
+    }
+
+    #[test]
+    fn client_only_never_switches_to_server_mode() {
+        for client_only in [false, true] {
+            let mut rpc = Rpc::new(config::Config {
+                bootstrap: Some(vec![]),
+                bind_address: Some(Ipv4Addr::LOCALHOST),
+                client_only,
+                ..Default::default()
+            })
+            .unwrap();
+
+            rpc.firewalled = false;
+            rpc.try_switching_to_server_mode();
+
+            assert_eq!(rpc.server_mode(), !client_only);
+        }
     }
 }

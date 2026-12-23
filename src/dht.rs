@@ -118,6 +118,16 @@ impl DhtBuilder {
         self
     }
 
+    /// Stay in client mode even if this node is publicly accessible.
+    ///
+    /// Use this if the node must not spend traffic and battery on requests of others. Has no effect
+    /// together with [Self::server_mode].
+    pub fn client_only(&mut self) -> &mut Self {
+        self.0.client_only = true;
+
+        self
+    }
+
     /// Create a Dht node.
     pub fn build(&self) -> Result<Dht, std::io::Error> {
         Dht::new(self.0.clone())
