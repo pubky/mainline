@@ -1252,4 +1252,14 @@ mod tests {
             Err(DecodeMessageError::UnexpectedMutableFieldsInImmutablePut)
         ));
     }
+
+    #[test]
+    fn deeply_nested_message_is_an_error() {
+        // Fits into one packet. A parser that follows it all the way down overflows the stack of a
+        // thread in a debug build, which ends the process.
+        let mut bytes = b"d1:t4:aaaa1:x".to_vec();
+        bytes.extend([b'l'; 2000]);
+
+        assert!(Message::from_bytes(&bytes).is_err());
+    }
 }
