@@ -31,6 +31,11 @@ impl Dht {
 pub struct AsyncDht(Dht);
 
 impl AsyncDht {
+    /// Same as [Dht::is_running].
+    pub fn is_running(&self) -> bool {
+        self.0.is_running()
+    }
+
     /// Information and statistics about this [Dht] node.
     pub async fn info(&self) -> Info {
         let (tx, rx) = flume::bounded::<Info>(1);
@@ -46,9 +51,7 @@ impl AsyncDht {
         let (tx, rx) = flume::bounded::<Vec<String>>(1);
         self.send(ActorMessage::ToBootstrap(tx));
 
-        rx.recv_async()
-            .await
-            .expect("actor thread unexpectedly shutdown")
+        rx.recv_async().await.unwrap_or_default()
     }
 
     // === Public Methods ===
@@ -85,9 +88,7 @@ impl AsyncDht {
             ResponseSender::ClosestNodes(tx),
         ));
 
-        rx.recv_async()
-            .await
-            .expect("Query was dropped before sending a response, please open an issue.")
+        rx.recv_async().await.unwrap_or_default()
     }
 
     // === Peers ===
@@ -342,9 +343,7 @@ impl AsyncDht {
             ResponseSender::ClosestNodes(tx),
         ));
 
-        rx.recv_async()
-            .await
-            .expect("Query was dropped before sending a response, please open an issue.")
+        rx.recv_async().await.unwrap_or_default()
     }
 
     /// Send a PUT request to the closest nodes, and optionally some extra nodes.
@@ -366,7 +365,7 @@ impl AsyncDht {
         self.put_inner(request, extra_nodes)
             .recv_async()
             .await
-            .expect("Query was dropped before sending a response, please open an issue.")
+            .unwrap_or_else(|_| Err(PutQueryError::Shutdown.into()))
     }
 
     // === Private Methods ===
@@ -413,10 +412,7 @@ pub struct GetMutableOutcomeReceiver(flume::Receiver<GetMutableOutcome>);
 impl GetMutableOutcomeReceiver {
     /// Wait for the mutable GET query to finish and return its aggregate diagnostics.
     pub async fn recv(self) -> GetMutableOutcome {
-        self.0
-            .recv_async()
-            .await
-            .expect("Query was dropped before sending a response, please open an issue.")
+        self.0.recv_async().await.unwrap_or_default()
     }
 }
 
@@ -1023,6 +1019,57 @@ mod test {
                 dht.put_mutable(MutableItem::new(signer, &value, 1002, None), Some(1000))
                     .await,
                 Err(PutMutableError::Concurrency(ConcurrencyError::CasFailed))
+            ));
+        }
+
+        futures::executor::block_on(test());
+    }
+
+    #[test]
+    fn no_panic_after_the_actor_thread_ended() {
+        #[derive(Debug, Clone)]
+        struct Panicking;
+
+        impl crate::RequestFilter for Panicking {
+            fn allow_request(&self, _: &crate::RequestSpecific, _: SocketAddrV4) -> bool {
+                panic!("filter")
+            }
+        }
+
+        async fn test() {
+            // Never answers.
+            let silent = std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+            let dht = Dht::builder()
+                .bootstrap(&[silent.local_addr().unwrap()])
+                .bind_address(Ipv4Addr::LOCALHOST)
+                .server_mode()
+                .server_settings(crate::ServerSettings {
+                    filter: Box::new(Panicking),
+                    ..Default::default()
+                })
+                .build()
+                .unwrap()
+                .as_async();
+            let address = dht.info().await.local_addr();
+            assert!(dht.is_running());
+
+            // One query is waiting while the thread ends, the others come later.
+            let waiting = dht.get_mutable_detailed(&[1; 32], None, None);
+            let _other = Dht::builder()
+                .bootstrap(&[address])
+                .bind_address(Ipv4Addr::LOCALHOST)
+                .build()
+                .unwrap();
+            assert_eq!(waiting.outcome.recv().await, GetMutableOutcome::default());
+            while dht.is_running() {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+
+            assert!(dht.find_node(Id::random()).await.is_empty());
+            assert!(dht.to_bootstrap().await.is_empty());
+            assert!(matches!(
+                dht.put_immutable(b"value").await,
+                Err(PutQueryError::Shutdown)
             ));
         }
 

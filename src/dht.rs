@@ -3,6 +3,11 @@
 use std::{
     collections::HashMap,
     net::{Ipv4Addr, SocketAddrV4, ToSocketAddrs},
+    panic::{catch_unwind, AssertUnwindSafe},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
     thread,
     time::Duration,
 };
@@ -28,7 +33,7 @@ use crate::rpc::config::Config;
 
 #[derive(Debug, Clone)]
 /// Mainline Dht node.
-pub struct Dht(pub(crate) Sender<ActorMessage>);
+pub struct Dht(pub(crate) Sender<ActorMessage>, Arc<AtomicBool>);
 
 #[derive(Debug, Default, Clone)]
 /// A builder for the [Dht] node.
@@ -131,20 +136,32 @@ impl Dht {
     /// port or other io errors while binding the udp socket.
     pub fn new(config: Config) -> Result<Self, std::io::Error> {
         let (sender, receiver) = flume::unbounded();
+        let running = Arc::new(AtomicBool::new(true));
 
         thread::Builder::new()
             .name("Mainline Dht actor thread".to_string())
-            .spawn(move || run(config, receiver))?;
+            .spawn({
+                let running = running.clone();
+
+                move || {
+                    if catch_unwind(AssertUnwindSafe(|| run(config, &receiver))).is_err() {
+                        running.store(false, Ordering::Release);
+
+                        // A message that stayed in the channel would keep its sender waiting for
+                        // an answer forever, so drop them all until the node is dropped.
+                        while receiver.recv().is_ok() {}
+                    }
+                }
+            })?;
 
         let (tx, rx) = flume::bounded(1);
 
-        sender
-            .send(ActorMessage::Check(tx))
-            .expect("actor thread unexpectedly shutdown");
+        let _ = sender.send(ActorMessage::Check(tx));
 
-        rx.recv().expect("actor thread unexpectedly shutdown")?;
+        rx.recv()
+            .unwrap_or_else(|_| Err(std::io::Error::other("actor thread unexpectedly shutdown")))?;
 
-        Ok(Dht(sender))
+        Ok(Dht(sender, running))
     }
 
     /// Returns a builder to edit settings before creating a Dht node.
@@ -172,7 +189,19 @@ impl Dht {
 
     // === Getters ===
 
+    /// Returns false if the thread that does the work of this node ended unexpectedly.
+    ///
+    /// Queries find nothing then, and [PutQueryError::Shutdown] is returned for every value to
+    /// store. The only way to go on is to create a new node.
+    pub fn is_running(&self) -> bool {
+        self.1.load(Ordering::Acquire)
+    }
+
     /// Information and statistics about this [Dht] node.
+    ///
+    /// # Panics
+    ///
+    /// If the node is not [running](Self::is_running).
     #[deprecated(note = "use the async API via Dht::as_async() instead")]
     pub fn info(&self) -> Info {
         let (tx, rx) = flume::bounded::<Info>(1);
@@ -187,7 +216,7 @@ impl Dht {
         let (tx, rx) = flume::bounded::<Vec<String>>(1);
         self.send(ActorMessage::ToBootstrap(tx));
 
-        rx.recv().expect("actor thread unexpectedly shutdown")
+        rx.recv().unwrap_or_default()
     }
 
     // === Public Methods ===
@@ -227,8 +256,7 @@ impl Dht {
             ResponseSender::ClosestNodes(tx),
         ));
 
-        rx.recv()
-            .expect("Query was dropped before sending a response, please open an issue.")
+        rx.recv().unwrap_or_default()
     }
 
     // === Peers ===
@@ -455,8 +483,7 @@ impl Dht {
             ResponseSender::ClosestNodes(tx),
         ));
 
-        rx.recv()
-            .expect("Query was dropped before sending a response, please open an issue.")
+        rx.recv().unwrap_or_default()
     }
 
     /// Send a PUT request to the closest nodes, and optionally some extra nodes.
@@ -476,7 +503,7 @@ impl Dht {
     ) -> Result<Id, PutError> {
         self.put_inner(request, extra_nodes)
             .recv()
-            .expect("Query was dropped before sending a response, please open an issue.")
+            .unwrap_or_else(|_| Err(PutQueryError::Shutdown.into()))
             .map(|outcome| outcome.target)
     }
 
@@ -494,9 +521,9 @@ impl Dht {
     }
 
     pub(crate) fn send(&self, message: ActorMessage) {
-        self.0
-            .send(message)
-            .expect("actor thrread unexpectedly shutdown");
+        // The actor thread receives until the last sender is gone. If it failed, it drops the
+        // message, so whoever waits for the answer notices.
+        let _ = self.0.send(message);
     }
 }
 
@@ -512,7 +539,7 @@ impl<T> Iterator for GetIterator<T> {
     }
 }
 
-fn run(config: Config, receiver: Receiver<ActorMessage>) {
+fn run(config: Config, receiver: &Receiver<ActorMessage>) {
     match Rpc::new(config) {
         Ok(mut rpc) => {
             let address = rpc.local_addr();
@@ -619,7 +646,7 @@ fn run(config: Config, receiver: Receiver<ActorMessage>) {
             }
         }
         Err(err) => {
-            if let Ok(ActorMessage::Check(sender)) = receiver.try_recv() {
+            if let Ok(ActorMessage::Check(sender)) = receiver.recv() {
                 let _ = sender.send(Err(err));
             }
         }
