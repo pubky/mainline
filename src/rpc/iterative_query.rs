@@ -231,6 +231,12 @@ impl IterativeQuery {
         self.query_requests.contains(&tid)
     }
 
+    /// The transaction ids of the primary query requests, in the order they were sent.
+    #[cfg(test)]
+    pub fn query_requests(&self) -> &[u32] {
+        &self.query_requests
+    }
+
     /// Add a node that responded with a token as a probable storage node.
     pub fn add_responding_node(&mut self, node: Node) {
         self.responders.add(node)

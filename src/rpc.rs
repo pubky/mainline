@@ -1229,11 +1229,12 @@ mod tests {
             }),
             Some(&[responder]),
         );
+        let transaction_id = rpc.iterative_queries[&target].query_requests()[0];
 
         let response = rpc.handle_response(
             responder,
             Message {
-                transaction_id: 0,
+                transaction_id,
                 message_type: MessageType::Response(ResponseSpecific::FindNode(
                     FindNodeResponseArguments {
                         responder_id: Id::random(),
