@@ -19,7 +19,7 @@ use crate::{
     },
     rpc::{
         to_socket_address, ConcurrencyError, GetMutableOutcome, GetRequestSpecific, Info, PutError,
-        PutOutcome, PutQueryError, Response, Rpc,
+        PutOutcome, PutQueryError, Response, Rpc, DEFAULT_BOOTSTRAP_NODES,
     },
     Node, ServerSettings,
 };
@@ -63,7 +63,11 @@ impl DhtBuilder {
     /// Useful when you want to augment the default bootstrapping nodes with
     /// dynamic list of nodes you have seen in previous sessions.
     pub fn extra_bootstrap<T: ToSocketAddrs>(&mut self, extra_bootstrap: &[T]) -> &mut Self {
-        let mut bootstrap = self.0.bootstrap.clone().unwrap_or_default();
+        let mut bootstrap = self
+            .0
+            .bootstrap
+            .clone()
+            .unwrap_or_else(|| to_socket_address(&DEFAULT_BOOTSTRAP_NODES));
         for address in to_socket_address(extra_bootstrap) {
             bootstrap.push(address);
         }
@@ -1359,5 +1363,22 @@ mod test {
             .nodes
             .iter()
             .all(|n| n.to_bootstrap().len() == size - 1));
+    }
+
+    #[test]
+    fn extra_bootstrap_adds_to_the_nodes_set_before() {
+        let mut builder = Dht::builder();
+        builder
+            .bootstrap(&["127.0.0.1:1"])
+            .extra_bootstrap(&["127.0.0.1:2"]);
+
+        assert_eq!(builder.0.bootstrap.unwrap().len(), 2);
+
+        let mut builder = Dht::builder();
+        builder.extra_bootstrap(&["127.0.0.1:2"]);
+
+        // The default nodes are only there with an internet connection.
+        let defaults = to_socket_address(&DEFAULT_BOOTSTRAP_NODES).len();
+        assert_eq!(builder.0.bootstrap.unwrap().len(), defaults + 1);
     }
 }

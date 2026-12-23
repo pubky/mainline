@@ -49,6 +49,7 @@ pub const DEFAULT_BOOTSTRAP_NODES: [&str; 4] = [
 
 const REFRESH_TABLE_INTERVAL: Duration = Duration::from_secs(15 * 60);
 const PING_TABLE_INTERVAL: Duration = Duration::from_secs(5 * 60);
+const BOOTSTRAP_LOOKUP_INTERVAL: Duration = Duration::from_secs(10);
 
 /// Result of `tick_get_queries`: completed queries and whether self-findnode finished.
 type GetQueriesResult = (Vec<GetQueryOutcome>, bool);
@@ -60,6 +61,10 @@ const MAX_CACHED_ITERATIVE_QUERIES: usize = 1000;
 pub struct Rpc {
     // Options
     bootstrap: Box<[SocketAddrV4]>,
+    /// Domain names to look up again as long as `bootstrap` is empty, for example because there
+    /// was no internet connection yet.
+    bootstrap_names: &'static [&'static str],
+    last_bootstrap_lookup: Instant,
 
     socket: KrpcSocket,
 
@@ -117,11 +122,18 @@ impl Rpc {
 
         let socket = KrpcSocket::new(&config)?;
 
+        let (bootstrap, bootstrap_names): (_, &[_]) = match config.bootstrap {
+            Some(bootstrap) => (bootstrap, &[]),
+            None => (
+                to_socket_address(&DEFAULT_BOOTSTRAP_NODES),
+                &DEFAULT_BOOTSTRAP_NODES,
+            ),
+        };
+
         Ok(Rpc {
-            bootstrap: config
-                .bootstrap
-                .unwrap_or_else(|| to_socket_address(&DEFAULT_BOOTSTRAP_NODES))
-                .into(),
+            bootstrap: bootstrap.into(),
+            bootstrap_names,
+            last_bootstrap_lookup: Instant::now(),
             socket,
 
             routing_table: RoutingTable::new(id),
@@ -865,6 +877,14 @@ impl Rpc {
     fn populate(&mut self) {
         self.last_table_refresh = Instant::now();
 
+        if self.bootstrap.is_empty()
+            && !self.bootstrap_names.is_empty()
+            && self.last_bootstrap_lookup.elapsed() >= BOOTSTRAP_LOOKUP_INTERVAL
+        {
+            self.bootstrap = to_socket_address(self.bootstrap_names).into();
+            self.last_bootstrap_lookup = Instant::now();
+        }
+
         if self.bootstrap.is_empty() {
             return;
         }
@@ -1257,5 +1277,27 @@ mod tests {
         assert_eq!(outcome.invalid_responses, 1);
         assert_eq!(outcome.responded(), 1);
         assert_eq!(outcome.timed_out(), 0);
+    }
+
+    #[test]
+    fn looks_up_bootstrapping_nodes_again() {
+        let mut rpc = Rpc::new(config::Config {
+            bootstrap: Some(vec![]),
+            bind_address: Some(Ipv4Addr::LOCALHOST),
+            ..Default::default()
+        })
+        .unwrap();
+        // As if the lookup had failed when the node was created.
+        rpc.bootstrap_names = &["127.0.0.1:1"];
+
+        rpc.populate();
+        assert!(rpc.bootstrap.is_empty());
+
+        rpc.last_bootstrap_lookup = Instant::now()
+            .checked_sub(BOOTSTRAP_LOOKUP_INTERVAL)
+            .unwrap();
+        rpc.populate();
+        assert_eq!(rpc.bootstrap.len(), 1);
+        assert_eq!(rpc.iterative_queries.len(), 1);
     }
 }
