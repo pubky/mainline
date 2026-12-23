@@ -25,7 +25,6 @@ const INFLIGHT_CLEANUP_INTERVAL: Duration = Duration::from_millis(200);
 /// A UdpSocket wrapper that formats and correlates DHT requests and responses.
 #[derive(Debug)]
 pub struct KrpcSocket {
-    next_tid: u32,
     socket: UdpSocket,
     pub(crate) server_mode: bool,
     inflight_requests: InflightRequests,
@@ -58,7 +57,6 @@ impl KrpcSocket {
 
         Ok(Self {
             socket,
-            next_tid: 0,
             server_mode: config.server_mode,
             inflight_requests: InflightRequests::new(request_timeout),
             last_cleanup: Instant::now(),
@@ -236,14 +234,17 @@ impl KrpcSocket {
         false
     }
 
-    /// Increments self.next_tid and returns the previous value.
-    fn tid(&mut self) -> u32 {
-        // We don't bother much with reusing freed transaction ids,
-        // since the timeout is so short we are unlikely to run out
-        // of 4294967295 ids in 2 seconds.
-        let tid = self.next_tid;
-        self.next_tid = self.next_tid.wrapping_add(1);
-        tid
+    /// A random id that no inflight request has.
+    ///
+    /// Whoever forges the address of a node also has to know the id, so nobody may be able to
+    /// guess it, not even a node that has seen the ids of other requests.
+    fn tid(&self) -> u32 {
+        loop {
+            let tid = getrandom::u32().expect("getrandom");
+            if !self.inflight(tid) {
+                return tid;
+            }
+        }
     }
 
     /// Set transactin_id, version and read_only
@@ -305,17 +306,24 @@ mod test {
     use super::*;
 
     #[test]
-    fn tid() {
-        let mut socket = KrpcSocket::server().unwrap();
+    fn transaction_ids_cannot_be_guessed() {
+        let mut socket = KrpcSocket::client().unwrap();
+        let address = socket.local_addr();
+        let mut ids: Vec<_> = (0..100)
+            .map(|_| {
+                let request = RequestSpecific {
+                    requester_id: Id::random(),
+                    request_type: RequestTypeSpecific::Ping,
+                };
+                socket.request(address, request)
+            })
+            .collect();
 
-        assert_eq!(socket.tid(), 0);
-        assert_eq!(socket.tid(), 1);
-        assert_eq!(socket.tid(), 2);
-
-        socket.next_tid = u32::MAX;
-
-        assert_eq!(socket.tid(), 4294967295);
-        assert_eq!(socket.tid(), 0);
+        ids.sort();
+        ids.dedup();
+        assert_eq!(ids.len(), 100);
+        // By chance, each half of the range is empty once in 2^100 times.
+        assert!(ids[0] < 1 << 31 && ids[99] >= 1 << 31);
     }
 
     #[test]
@@ -324,7 +332,6 @@ mod test {
         let server_address = server.local_addr();
 
         let mut client = KrpcSocket::client().unwrap();
-        client.next_tid = 120;
 
         let client_address = client.local_addr();
         let request = RequestSpecific {
@@ -337,17 +344,16 @@ mod test {
         let server_thread = thread::spawn(move || loop {
             if let Some((message, from)) = server.recv_from() {
                 assert_eq!(from.port(), client_address.port());
-                assert_eq!(message.transaction_id, 120);
                 assert!(message.read_only, "Read-only should be true");
                 assert_eq!(message.version, Some(VERSION), "Version should be 'RS'");
                 assert_eq!(message.message_type, MessageType::Request(expected_request));
-                break;
+                break message.transaction_id;
             }
         });
 
-        client.request(server_address, request);
+        let transaction_id = client.request(server_address, request);
 
-        server_thread.join().unwrap();
+        assert_eq!(server_thread.join().unwrap(), transaction_id);
     }
 
     #[test]
