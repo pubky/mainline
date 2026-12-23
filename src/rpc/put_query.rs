@@ -9,6 +9,9 @@ use crate::{
 
 use super::socket::KrpcSocket;
 
+/// The number of closest nodes to store a value at, at most.
+const MAX_NODES: usize = u8::MAX as usize;
+
 /// Stores data at the closest nodes after an [super::IterativeQuery] is done,
 /// or when a previous cached query is available.
 ///
@@ -20,7 +23,7 @@ pub struct PutQuery {
     stored_at: u32,
     inflight_requests: Vec<u32>,
     pub request: PutRequestSpecific,
-    errors: Vec<(u8, ErrorSpecific)>,
+    errors: Vec<(usize, ErrorSpecific)>,
     extra_nodes: Box<[Node]>,
 }
 
@@ -50,12 +53,10 @@ impl PutQuery {
             Err(PutQueryError::NoClosestNodes)?;
         }
 
-        assert!(
-            closest_nodes.len() <= u8::MAX as usize,
-            "should not send PUT query to more than 256 nodes"
-        );
+        // Anybody can make up any number of nodes close to the target, so this is no error.
+        let closest_nodes = closest_nodes.iter().take(MAX_NODES);
 
-        for node in closest_nodes.iter().chain(self.extra_nodes.iter()) {
+        for node in closest_nodes.chain(self.extra_nodes.iter()) {
             // Set correct values to the request placeholders
             if let Some(token) = node.token() {
                 let tid = socket.request(
@@ -172,7 +173,7 @@ impl PutQuery {
         }
 
         let (count, error) = self.most_common_error()?;
-        let half = ((self.inflight_requests.len() / 2) + 1) as u8;
+        let half = (self.inflight_requests.len() / 2) + 1;
         if count < half {
             return None;
         }
@@ -183,7 +184,7 @@ impl PutQuery {
         }
     }
 
-    fn most_common_error(&self) -> Option<(u8, PutError)> {
+    fn most_common_error(&self) -> Option<(usize, PutError)> {
         self.errors
             .first()
             .and_then(|(count, error)| match error.code {
@@ -265,12 +266,14 @@ pub enum ConcurrencyError {
 
 #[cfg(test)]
 mod tests {
+    use std::net::{Ipv4Addr, SocketAddrV4};
+
     use crate::{
-        common::{PutMutableRequestArguments, PutRequestSpecific},
-        MutableItem, SigningKey,
+        common::{PutImmutableRequestArguments, PutMutableRequestArguments, PutRequestSpecific},
+        Id, MutableItem, Node, SigningKey,
     };
 
-    use super::{ConcurrencyError, PutError, PutQuery};
+    use super::{ConcurrencyError, PutError, PutQuery, MAX_NODES};
     use crate::common::ErrorSpecific;
     use crate::rpc::socket::KrpcSocket;
 
@@ -305,5 +308,26 @@ mod tests {
             code: 301,
             description: "cas failed".to_string(),
         }
+    }
+
+    #[test]
+    fn stores_at_a_limited_number_of_nodes() {
+        let request = PutRequestSpecific::PutImmutable(PutImmutableRequestArguments {
+            target: Id::random(),
+            v: b"value".as_slice().into(),
+        });
+        let nodes: Vec<_> = (0..300)
+            .map(|_| {
+                let address = SocketAddrV4::new(Ipv4Addr::LOCALHOST, 1);
+                Node::new_with_token(Id::random(), address, [0; 4].into())
+            })
+            .collect();
+        let mut query = PutQuery::new(*request.target(), request, None);
+
+        query
+            .start(&mut KrpcSocket::client().unwrap(), &nodes)
+            .unwrap();
+
+        assert_eq!(query.inflight_requests.len(), MAX_NODES);
     }
 }
