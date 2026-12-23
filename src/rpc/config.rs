@@ -3,7 +3,7 @@ use std::{
     time::Duration,
 };
 
-use super::{ServerSettings, DEFAULT_REQUEST_TIMEOUT};
+use super::{ServerSettings, DEFAULT_QUERY_TIMEOUT, DEFAULT_REQUEST_TIMEOUT};
 
 #[derive(Debug, Clone)]
 /// Dht Configurations
@@ -39,6 +39,10 @@ pub struct Config {
     ///
     /// Defaults to 0.0.0.0 (all interfaces)
     pub bind_address: Option<Ipv4Addr>,
+    /// How long a query may take in total.
+    ///
+    /// Defaults to [DEFAULT_QUERY_TIMEOUT]
+    pub query_timeout: Duration,
 }
 
 impl Default for Config {
@@ -51,6 +55,7 @@ impl Default for Config {
             server_mode: false,
             public_ip: None,
             bind_address: None,
+            query_timeout: DEFAULT_QUERY_TIMEOUT,
         }
     }
 }
