@@ -24,7 +24,8 @@ exclude = ["/docs/*", "/examples/*"]
 
 [dependencies]
 getrandom = { version = "0.4", default-features = false }
-serde_bencode = { version = "0.2.4", default-features = false }
+# serde_bencode 0.2.5 or newer is required: older versions can overflow the stack on nested lists.
+serde_bencode = { version = "0.2.5", default-features = false }
 serde = { version = "1.0.228", features = ["derive"] }
 serde_bytes = "0.11.19"
 thiserror = { version = "2.0.18", default-features = false }
