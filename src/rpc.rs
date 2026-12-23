@@ -475,7 +475,7 @@ impl Rpc {
         // This is the only exception; the first node creating the DHT,
         // without this exception, the bootstrapping node's routing table
         // will never be populated.
-        if self.bootstrap.is_empty() {
+        if self.bootstrap.is_empty() && (!self.public_nodes_only || is_public(&from)) {
             if let RequestTypeSpecific::FindNode(param) = &request_specific.request_type {
                 self.routing_table.add(Node::new(param.target, from));
             }
@@ -1324,6 +1324,36 @@ mod tests {
                 assert_eq!(candidates, [public, private]);
                 assert_eq!(query.best_address(), Some(private));
             }
+        }
+    }
+
+    #[test]
+    fn public_nodes_only_ignores_requests_from_private_addresses() {
+        for (public_nodes_only, from, added) in [
+            (false, [192, 168, 1, 1], true),
+            (true, [192, 168, 1, 1], false),
+            (true, [1, 1, 1, 1], true),
+        ] {
+            let mut rpc = Rpc::new(config::Config {
+                bootstrap: Some(vec![]),
+                bind_address: Some(Ipv4Addr::LOCALHOST),
+                public_nodes_only,
+                ..Default::default()
+            })
+            .unwrap();
+
+            rpc.handle_request(
+                SocketAddrV4::new(from.into(), 6881),
+                1,
+                RequestSpecific {
+                    requester_id: Id::random(),
+                    request_type: RequestTypeSpecific::FindNode(FindNodeRequestArguments {
+                        target: Id::random(),
+                    }),
+                },
+            );
+
+            assert_eq!(rpc.routing_table.is_empty(), !added);
         }
     }
 }
