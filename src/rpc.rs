@@ -470,8 +470,8 @@ impl Rpc {
         //
         // This is the only exception; the first node creating the DHT,
         // without this exception, the bootstrapping node's routing table
-        // will never be populated.
-        if self.bootstrap.is_empty() {
+        // will never be populated. A client is never the first node.
+        if self.bootstrap.is_empty() && !self.client_only {
             if let RequestTypeSpecific::FindNode(param) = &request_specific.request_type {
                 self.routing_table.add(Node::new(param.target, from));
             }
@@ -1278,6 +1278,33 @@ mod tests {
             rpc.try_switching_to_server_mode();
 
             assert_eq!(rpc.server_mode(), !client_only);
+        }
+    }
+
+    #[test]
+    fn client_only_ignores_nodes_that_send_requests() {
+        for (client_only, from, added) in [(false, [1, 1, 1, 1], true), (true, [1, 1, 1, 1], false)]
+        {
+            let mut rpc = Rpc::new(config::Config {
+                bootstrap: Some(vec![]),
+                bind_address: Some(Ipv4Addr::LOCALHOST),
+                client_only,
+                ..Default::default()
+            })
+            .unwrap();
+
+            rpc.handle_request(
+                SocketAddrV4::new(from.into(), 6881),
+                1,
+                RequestSpecific {
+                    requester_id: Id::random(),
+                    request_type: RequestTypeSpecific::FindNode(FindNodeRequestArguments {
+                        target: Id::random(),
+                    }),
+                },
+            );
+
+            assert_eq!(rpc.routing_table.is_empty(), !added);
         }
     }
 }
